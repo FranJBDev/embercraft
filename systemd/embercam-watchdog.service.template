@@ -1,0 +1,13 @@
+[Unit]
+Description=EmberCam freshness watchdog
+After=embercam-viewer.service
+
+[Service]
+ExecStart=/bin/sh __EMBERCRAFT_ROOT__/cam/watchdog.sh
+Restart=always
+RestartSec=5
+StandardOutput=append:__EMBERCRAFT_ROOT__/cam/watchdog.log
+StandardError=append:__EMBERCRAFT_ROOT__/cam/watchdog.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,90 @@
+# EmberCraft — archivos que NO deben subirse al repo
+
+# Dependencias y artefactos de runtime
+node_modules/
+cam/viewer/node_modules/
+cam/tools/
+cam/natives/
+
+# JAR del servidor (se descarga con el instalador; ~40-52 MB)
+server116/paper-*.jar
+server/paper.jar
+
+# Configuracion local del servidor: solo se versiona server.properties.example
+server116/server.properties
+server116/server.properties.bak
+server116/bukkit.yml
+server116/commands.yml
+server116/help.yml
+server116/paper.yml
+server116/permissions.yml
+server116/spigot.yml
+server116/banned-ips.json
+server116/banned-players.json
+server116/eula.txt
+server116/ops.json
+server116/usercache.json
+server116/version_history.json
+server116/whitelist.json
+server116/plugins/
+server/paper.jar
+server/server.properties
+server/bukkit.yml
+server/commands.yml
+server/help.yml
+server/paper.yml
+server/permissions.yml
+server/spigot.yml
+server/banned-ips.json
+server/banned-players.json
+server/eula.txt
+server/ops.json
+server/usercache.json
+server/version_history.json
+server/whitelist.json
+server/plugins/
+server/cache/
+server/logs/
+
+# Mundo jugable / datos del servidor (pesado y personal: respaldar aparte, no por git)
+server116/forest/
+server116/forest_nether/
+server116/forest_the_end/
+server116/world/
+server116/world_nether/
+server116/world_the_end/
+server116/cache/
+server116/logs/
+server116/session.lock
+server116/*/session.lock
+
+# Estado vivo del bot/cerebro (efímero, se recrea al arrancar)
+cam/state.json
+cam/cmd.json
+cam/result.json
+cam/plans.json
+cam/history.jsonl
+cam/inbox.jsonl
+cam/inbox.jsonl.bak-legacy
+cam/inbox.cursor
+cam/cron.lock
+cam/cron_last.json
+cam/cron-status.json
+cam/last_cmd_id.txt
+cam/ultimo_disparo.json
+cam/*.log
+
+# Logs y cachés del servidor
+*.log
+*.log.gz
+paper-console.fifo
+hs_err*.log
+
+# Secretos locales (nunca commitear)
+.env
+.env.*
+!.env.example
+memory/mc-auth.json
+
+# Sistema
+.DS_Store

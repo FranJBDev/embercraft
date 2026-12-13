@@ -1,0 +1,10 @@
+{
+  "dependencies": {
+    "minecraft-data": "^2.75.0",
+    "mineflayer": "^3.18.0",
+    "mineflayer-pathfinder": "^1.10.0",
+    "prismarine-viewer": "^1.28.0",
+    "three": "^0.160.0",
+    "vec3": "^0.1.10"
+  }
+}

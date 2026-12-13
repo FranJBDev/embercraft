@@ -1,0 +1,15 @@
+[Unit]
+Description=EmberCam viewer
+After=network-online.target
+
+[Service]
+WorkingDirectory=__EMBERCRAFT_ROOT__/cam/viewer
+Environment=MC_VERSION=1.16.5
+ExecStart=/usr/bin/node viewer.js
+Restart=always
+RestartSec=45
+StandardOutput=append:__EMBERCRAFT_ROOT__/cam/viewer/viewer.log
+StandardError=append:__EMBERCRAFT_ROOT__/cam/viewer/viewer.log
+
+[Install]
+WantedBy=default.target
