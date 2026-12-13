@@ -137,9 +137,34 @@ const guardia = setTimeout(() => {
 
 // Trazas: de dónde sale la velocidad no finita. Estos listeners se registran
 // después de los de Mineflayer, así que ven el estado ya actualizado.
+// Vigila x, y, z de la velocidad. La primera vez que pase de finito a no finito,
+// registra el stack de quien lo escribió.
+function vigilarVelocidad () {
+  const v = bot.entity.velocity
+  for (const eje of ['x', 'y', 'z']) {
+    let valor = v[eje]
+    Object.defineProperty(v, eje, {
+      configurable: true,
+      enumerable: true,
+      get: () => valor,
+      set: (nuevo) => {
+        if (!Number.isFinite(nuevo) && Number.isFinite(valor)) {
+          log('velocidad_no_finita', {
+            eje,
+            valor: String(nuevo),
+            stack: new Error().stack.split('\n').slice(2, 9).map((s) => s.trim()),
+          })
+        }
+        valor = nuevo
+      },
+    })
+  }
+}
+
 bot._client.once('login', () => {
   bot.physicsEnabled = false   // apagada desde el login, antes de cualquier tick
   log('login', foto(bot))
+  vigilarVelocidad()
 })
 bot._client.on('position', () => log('position', foto(bot)))
 bot._client.on('entity_velocity', (p) => log('entity_velocity', {
