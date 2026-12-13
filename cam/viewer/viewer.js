@@ -58,6 +58,12 @@ const INBOX_FILE = require('path').join(__dirname, '..', 'inbox.jsonl');
 const TRUSTED_PLAYER = 'gandhyman';
 // Estado del loop parasimpático (se publica en state.json como `parasimpatico`).
 let paraEstado = { activa: false, tarea: 'ninguna', ultimoLog: '' };
+// --- MODO DEBUG OP (solo pruebas locales): OP + invulnerable reversibles ---
+// Se activa con la accion debug_op y se apaga con debug_off. El OP se concede por la
+// consola del servidor (FIFO paper-console.fifo, el mismo canal de ember-stop.sh);
+// si el FIFO no existe (viewer standalone), se concede escribiendo server116/ops.json
+// SOLO si encontramos el UUID offline en usercache.json (nunca inventar UUIDs).
+let debugModo = { activo: false, desde: 0, invulnerable: false, opAplicado: false };
 function leerId(p){ try { return JSON.parse(fs.readFileSync(p,'utf8')).id ?? 0; } catch(e) { return 0; } }
 // Arranque (orden de Francisco): un comando pendiente tras reiniciar se marca INTERRUMPIDO
 // en result.json, para que el cerebro replanifie. Nunca repetir un batch ya lanzado.
@@ -114,7 +120,9 @@ function writeState(bot) {
       nearby, players, timeOfDay: bot.time?.timeOfDay,
       trail: trail.slice(-100), gotoDestino, atascado,
       physOn: !!bot.physicsEnabled, escapando,
-      parasimpatico: { activa: !!paraEstado.activa, tarea: paraEstado.tarea, ultimoLog: paraEstado.ultimoLog }
+      cola: (globalThis.__colaRef ? globalThis.__colaRef() : { pendientes: 0, ejecutando: false, necesitaReplan: false, planIdActual: 0 }),
+      parasimpatico: { activa: !!paraEstado.activa, tarea: paraEstado.tarea, ultimoLog: paraEstado.ultimoLog },
+      debug: { activo: !!debugModo.activo, invulnerable: !!debugModo.invulnerable, opAplicado: !!debugModo.opAplicado, desde: debugModo.desde || 0 }
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 1));
     return state;
@@ -130,27 +138,53 @@ function writeState(bot) {
 // y sigue ejecutando: si conFisica nunca corre fn(), gotoSimple jamas camina.
 let colaMov = Promise.resolve();
 let escapando = false;
+let movEpoca = 0; // subir el numero = cancelar lo que este en curso o encolado
+let movPendientes = 0; // trabajos de conFisica esperando/en curso (watchdog de cola)
+let movUltimoFin = Date.now(); // ultimo fin de trabajo (nace en ahora: el watchdog no dispara en falso)
+function cancelarMovimiento(bot) {
+  movEpoca++;
+  try { bot.clearControlStates(); } catch(e) {}
+  try { bot.pathfinder.setGoal(null); } catch(e) {}
+}
 async function esperarChunks(bot, ms = 3000) {
   try { await Promise.race([bot.waitForChunksToLoad(), new Promise(r => setTimeout(r, ms))]); } catch(e) {}
 }
-function conFisica(bot, fn) {
-  // ARREGLO KICK (2026-12-13): la fisica queda ON estable desde el spawn tras
-  // chunks (ver handler spawn). Aqui SOLO se serializa y se limpia al salir;
-  // NO se enciende/apaga por tarea (eso disparaba invalid_player_movement).
+let movEnCurso = 0; // trabajos de conFisica esperando/en curso (watchdog de cola, punto 5)
+function conFisica(bot, fn, ms = 25000) {
+  const epoca = movEpoca;
+  movEnCurso++;
   const p = colaMov.then(async () => {
+    if (movEpoca !== epoca) throw new Error('cancelado');
     await esperarChunks(bot, 3000);
-    try { bot.physicsEnabled = true; } catch(e) {}
+    // CONTENCION (no arreglo): fisica OFF por defecto. Encenderla por tarea disparaba
+    // invalid_player_movement incluso quieto. Sin fisica el bot no camina; la cola
+    // igual avanza por timeouts (goto_pf expira solo, jump/step no bloquean).
     try {
-      return await fn();
+      return await withTimeout(Promise.resolve().then(fn), ms); // un trabajo nunca bloquea la cola
+    } catch (e) {
+      if (e.message === 'timeout') movEpoca++; // corta lo que siga vivo de ese trabajo
+      throw e;
     } finally {
       try { bot.clearControlStates(); } catch(e) {}
       try { bot.pathfinder.setGoal(null); } catch(e) {}
-      // fisica se mantiene ON (estable); no apagar aqui
+      // fisica se mantiene OFF (contencion); los timeouts de conFisica protegen la cola
     }
   });
   colaMov = p.catch(() => {});
+  p.finally(() => { movEnCurso = Math.max(0, movEnCurso - 1); movUltimoFin = Date.now(); }).catch(()=>{});
   return p;
 }
+// Red de seguridad: si hay trabajo en curso pero ninguno termina en 60s, se abandona la cola.
+setInterval(() => {
+  try {
+    if (movEnCurso > 0 && Date.now() - movUltimoFin > 60000) {
+      console.error('[cam] watchdog cola: sin fin de trabajo en 60s con', movEnCurso, 'en curso — reseteando colaMov y subiendo epoca');
+      colaMov = Promise.resolve();
+      movEpoca++;
+      try { if (apiBot) { apiBot.clearControlStates(); apiBot.pathfinder.setGoal(null); } } catch(e) {}
+    }
+  } catch(e) {}
+}, 15000);
 const gotoSeguro = (bot, destino, radio, timeoutMs) =>
   conFisica(bot, () => gotoSimple(bot, destino, radio, timeoutMs));
 
@@ -247,9 +281,11 @@ async function gotoSimple(bot, destino, radio = 1.5, timeoutMs = 15000) {
     console.log('[cam] gotoSimple abortado: posicion no finita (sin emitir controles)');
     return 'error: posicion_no_finita';
   }
+  const ep = movEpoca; // cancelacion por epoca: si el cerebro ordena, este bucle corta solo
   gotoDestino = {x: destino.x, y: destino.y, z: destino.z};
   const fin = Date.now() + timeoutMs; let ok = false;
   while (Date.now() < fin) {
+    if (movEpoca !== ep) { /* orden nueva del cerebro: abortar este trayecto */ break; }
     if (abortarMov) { abortarMov = false; break; } // prioridad al escape en curso
     if (!posFinita(bot)) { console.log('[cam] gotoSimple abortado a mitad: posicion no finita'); break; }
     const pos = bot.entity.position;
@@ -379,12 +415,99 @@ async function recolectarTierra(bot, opts = {}) {
   return `error: sin_tierra_util tras ${intentos} intentos (tierra=${actual})`;
 }
 
+// --- PROGRESION RAPIDA 1.16.5 (aldeas/granjas/Nether/End) ---
+// Modulo separado para no inflar execCmd: se carga aqui, tras gotoSimple/recolectarTierra,
+// y reutiliza exactamente los mismos helpers probados (gotoSeguro, conFisica, etc.).
+let progresion665 = null;
+try { progresion665 = require('./progresion.js'); } catch(e) { console.error('[cam] progresion.js no cargo:', e.message); }
+
+// Escribe un comando en la consola de Paper via FIFO (misma via que ember-stop.sh).
+// Devuelve true si el FIFO existia y la escritura no fallo.
+function consolaPaper(cmd) {
+  try {
+    const fifo = require('path').join(__dirname, '..', '..', 'paper-console.fifo');
+    if (!fs.existsSync(fifo) || !fs.statSync(fifo).isFIFO()) return false;
+    fs.writeFileSync(fifo, String(cmd).trim() + '\n');
+    return true;
+  } catch(e) { console.error('[cam] consolaPaper fallo:', e.message); return false; }
+}
+function opsJsonDarOp(nombre) {
+  // Respaldo directo a ops.json usando el UUID offline de usercache.json (sin inventar).
+  try {
+    const dirSrv = require('path').join(__dirname, '..', '..', 'server116');
+    const uc = JSON.parse(fs.readFileSync(require('path').join(dirSrv, 'usercache.json'), 'utf8'));
+    const hit = (Array.isArray(uc) ? uc : []).find(u => String(u.name || '').toLowerCase() === String(nombre).toLowerCase());
+    if (!hit || !hit.uuid) return false;
+    const opsPath = require('path').join(dirSrv, 'ops.json');
+    let ops = [];
+    try { ops = JSON.parse(fs.readFileSync(opsPath, 'utf8')); } catch(e) { ops = []; }
+    if (!Array.isArray(ops)) ops = [];
+    if (!ops.some(o => String(o.uuid || '').toLowerCase() === String(hit.uuid).toLowerCase())) {
+      ops.push({ uuid: hit.uuid, name: hit.name || nombre, level: 4, bypassesPlayerLimit: true });
+      fs.writeFileSync(opsPath, JSON.stringify(ops, null, 2));
+    }
+    return true;
+  } catch(e) { console.error('[cam] opsJsonDarOp fallo:', e.message); return false; }
+}
+function aplicarEfectoDebug(bot, nombre, comando) {
+  // El bot ejecuta el comando sobre si mismo via chat (requiere OP ya aplicado).
+  try { bot.chat(String(comando)); return true; } catch(e) { console.error('[cam] ' + nombre + ' fallo:', e.message); return false; }
+}
+async function activarModoDebug(bot) {
+  if (!bot.entity?.position) return 'error: sin_posicion';
+  const nombre = bot.username;
+  if (!/^[A-Za-z0-9_]{3,16}$/.test(String(nombre))) return 'error: username_invalido';
+  debugModo.activo = true; debugModo.desde = Date.now();
+  let opOk = consolaPaper('op ' + nombre);
+  if (!opOk) opOk = opsJsonDarOp(nombre);
+  debugModo.opAplicado = !!opOk;
+  await sleep(600);
+  // Invulnerabilidad reversible para pruebas: resistencia al dano (nivel 255 = inmunidad practica en 1.16.5).
+  // Duracion larga (3600s = 3600 ticks? en comandos de efecto son segundos): se reaplica en debug_off limpiando.
+  let invOk = false;
+  if (opOk) {
+    invOk = aplicarEfectoDebug(bot, 'resistance', 'effect give @s minecraft:resistance 3600 254 true');
+    await sleep(400);
+    // Curacion inmediata para que las pruebas no nazcan a 2 HP.
+    aplicarEfectoDebug(bot, 'heal', 'effect give @s minecraft:instant_health 1 10 true');
+    await sleep(300);
+    aplicarEfectoDebug(bot, 'food', 'effect give @s minecraft:saturation 1 10 true');
+    debugModo.invulnerable = !!invOk;
+  }
+  writeState(bot);
+  return `ok debug_op op=${debugModo.opAplicado} invulnerable=${debugModo.invulnerable} usuario=${nombre}`;
+}
+async function desactivarModoDebug(bot) {
+  let limpia = false;
+  try {
+    if (debugModo.activo) {
+      aplicarEfectoDebug(bot, 'clear_resistance', 'effect clear @s minecraft:resistance');
+      limpia = true;
+      await sleep(300);
+    }
+  } catch(e) {}
+  debugModo = { activo: false, desde: 0, invulnerable: false, opAplicado: false };
+  writeState(bot);
+  return `ok debug_off (efectos limpiados=${limpia}; el OP de ops.json se conserva a proposito para debug, quitalo con /deop en juego si quieres)`;
+}
+
 async function execCmd(bot, cmd) {
   const a = cmd.args || {};
   console.log(`[free] cmd #${cmd.id} ${cmd.action} ${JSON.stringify(a)}`);
   let result = 'ok';
   try {
-    if (cmd.action === 'goto' || cmd.action === 'goto_pf') {
+    // Acciones de progresion (aldea/golem/hierro/granjas/tradeo/nether/end), serializadas por la cola.
+    if (progresion665 && typeof progresion665.progresion665Action === 'function') {
+      const rp = await progresion665.progresion665Action(bot, cmd);
+      if (rp != null) { console.log(`[free] #${cmd.id} -> ${rp}`); return rp; }
+    }
+    if (cmd.action === 'debug_op') {
+      result = await activarModoDebug(bot);
+      return result; // ya viene con prefijo ok/error; el caller no lo re-envuelve
+    } else if (cmd.action === 'debug_off') {
+      result = await desactivarModoDebug(bot);
+      return result;
+    } else if (cmd.action === 'goto' || cmd.action === 'goto_pf') {
       // MOTOR POR DEFECTO (promovido 2026-12-13 tras 2 corridas limpias sin kick/NaN
       // en este y oeste, ~20b en 7.5-13.7s vs walker 9.4b/30s sin llegar).
       // Fallback explicito: accion 'goto_simple' (walker manual gotoSeguro/gotoSimple).
@@ -418,7 +541,7 @@ async function execCmd(bot, cmd) {
           try { bot.clearControlStates(); } catch(e) {}
           gotoDestino = null;
         }
-      }), msMax).catch(e => { throw new Error('goto_pf timeout/err: ' + String(e.message || e).slice(0, 100)); });
+      }, msMax + 5000), msMax).catch(e => { throw new Error('goto_pf timeout/err: ' + String(e.message || e).slice(0, 100)); });
       const dur = ((Date.now() - t0) / 1000).toFixed(1);
       if (String(result).startsWith('error:')) throw new Error('goto_pf ' + String(result).slice(0, 80) + ' (' + dur + 's)');
       try { bot.pathfinder.setGoal(null); } catch(e) {}
@@ -447,12 +570,12 @@ async function execCmd(bot, cmd) {
         return ok ? `junto a ${a.player}` : `error: follow timeout cerca de ${a.player}`;
       });
     } else if (cmd.action === 'chop') {
-      if (!bot.entity?.position) return 'error: sin_posicion'; // sin posicion no hay troncoCercano ni goto seguros
+      if (!posFinita(bot)) return 'error: sin_posicion'; // guarda inicial: sin posicion finita no se lee .y ni se mueve
       // AUTONOMO en el viewer: busca, se mueve y reintenta solo; solo avisa error si se rinde.
       // OJO: NO envolver todo en conFisica: gotoSeguro ya enciende la fisica por movimiento.
       const esTronco = (b) => !!b && !!b.name && b.name.endsWith('_log');
       const troncoCercano = (radio) => {
-        if (!bot.entity?.position) return null;
+        if (!posFinita(bot)) return null;
         const y = bot.entity.position.y;
         return bot.findBlock({ maxDistance: radio, matching: b => !!b && esTronco(b) && !!b.position && b.position.y <= y + 1 });
       };
@@ -473,6 +596,7 @@ async function execCmd(bot, cmd) {
       const radio = Number(a.radius ?? 8);
       let ok = false; let ultError = '';
       for (let intento = 0; intento < 3 && !ok; intento++) {
+        if (!posFinita(bot)) { ultError = 'sin_posicion'; break; } // muerte/respawn a mitad de chop: rendirse limpio
         const tronco = troncoCercano(radio);
         if (!tronco) {
           // Sin arboles a la vista: camina a otra zona y vuelve a buscar (no espera al cerebro)
@@ -572,10 +696,10 @@ async function start() {
     setTimeout(() => clearInterval(probe), 20000);
     await new Promise(r => setTimeout(r, 2000)); // deja que el servidor sincronice la posicion antes de moverte
     try { await withTimeout(bot.waitForChunksToLoad(), 10000); logP('[cam] chunks listos', bot.entity.position); } catch(e) { logP('[cam] waitForChunksToLoad error/timeout:', e.message); }
-    // Fisica estable ON (una sola vez, tras chunks) + posicion valida antes de cualquier movimiento.
+    // CONTENCION: fisica OFF permanente tras chunks (encenderla aqui pateaba quieto, probado 03:41-03:42).
     for (let _wi = 0; _wi < 20 && !posFinita(bot); _wi++) await sleep(250);
-    try { bot.physicsEnabled = true; } catch(e) { console.error('[cam] physicsEnabled=true (estable) fallo:', e.message); }
-    console.log('[cam] fisica estable ON tras chunks; posFinita=', posFinita(bot));
+    try { bot.physicsEnabled = false; } catch(e) { console.error('[cam] physicsEnabled=false (contencion) fallo:', e.message); }
+    console.log('[cam] fisica OFF (contencion) tras chunks; posFinita=', posFinita(bot));
     console.log('[cam] EmberCam (modo libre) entró al mundo, cámara 3D...');
     try { mineflayerViewer(bot, { port: VIEW_PORT, firstPerson: false }); } catch(e) { console.error('[cam] viewer ya activo o puerto ocupado, sigo sin re-crearlo:', e.message); }
     console.log(`[cam] Cámara lista en http://127.0.0.1:${VIEW_PORT}`);
@@ -590,7 +714,8 @@ async function start() {
     const PLANS_FILE = require('path').join(__dirname, '..', 'plans.json');
     const conTimeout = (promesa, ms) => Promise.race([promesa, new Promise(res => setTimeout(() => res('error: timeout'), ms))]);
     let pollBusy = false; let pollStartedAt = 0;
-    let cola = []; let ejecutando = false; let necesitaReplan = false; let planIdActual = leerUltimo(); // anti-stale: un plan viejo en disco NO se recarga al reiniciar
+    let cola = []; let ejecutando = false; let necesitaReplan = false; let replanPedido = false; let planIdActual = leerUltimo();
+    globalThis.__colaRef = () => ({ pendientes: cola.length, ejecutando: !!ejecutando, necesitaReplan: !!necesitaReplan, planIdActual, movEpoca: (typeof movEpoca!=='undefined'?movEpoca:0), movEnCurso: (typeof movEnCurso!=='undefined'?movEnCurso:0) }); // anti-stale: un plan viejo en disco NO se recarga al reiniciar
     // --- Guardas de disparo al cerebro (cada disparo = 1 peticion al modelo) ---
     const { execFile } = require('child_process');
     const OPENCLAW = process.env.OPENCLAW_BIN || 'openclaw' // resuelto por PATH; instala OpenClaw Gateway en la PC destino
@@ -648,11 +773,12 @@ async function start() {
         if (!fs.existsSync(PLANS_FILE)) return;
         const pj = JSON.parse(fs.readFileSync(PLANS_FILE,'utf8'));
         const planT = Number(pj.t || 0);
-        const planFresco = !planT || (Date.now() - planT < 10 * 60 * 1000);
+        const planFresco = planT > 0 && (Date.now() - planT < 10 * 60 * 1000); // sin t o viejo = stale
+        if (pj.planId && pj.planId !== planIdActual && !planFresco) { planIdActual = pj.planId; console.log('[cam] plan viejo ignorado: plan', pj.planId, 't=', planT); return; }
         if (pj.planId && pj.planId !== planIdActual && planFresco && Array.isArray(pj.batches) && pj.batches.length) {
           planIdActual = pj.planId;
           cola = pj.batches.slice(0,5).map(b => Array.isArray(b) ? b.slice(0,10) : [b]);
-          necesitaReplan = false;
+          necesitaReplan = false; replanPedido = false;
           console.log(`[cam] cola de planes cargada: plan ${planIdActual}, ${cola.length} batches`);
         }
       } catch(e) {}
@@ -660,7 +786,11 @@ async function start() {
     async function drenarCola() {
       if (ejecutando || escapando) return;
       cargarPlanesSiNuevos();
-      if (!cola.length && !necesitaReplan) return; // sin trabajo: el disparo vive en el poll de cmd (abajo)
+      if (necesitaReplan) {   // sin plan nuevo: pedirlo una sola vez y dejar libre el basal
+        if (!replanPedido) { replanPedido = true; dispararCerebro('error'); }
+        return;
+      }
+      if (!cola.length) return;
       ejecutando = true; pollBusy = true; pollStartedAt = Date.now();
       try {
         while (cola.length && !necesitaReplan) {
@@ -672,8 +802,9 @@ async function start() {
             const ini = Date.now();
             const r = await conTimeout(execCmd(bot, {id:planIdActual||cmdId, action:step.action, args:step.args||{}}), step.args?.timeoutMs ?? 20000);
             try { fs.appendFileSync(HIST_FILE, JSON.stringify({t:Date.now(), tipo:'paso', id:planIdActual||cmdId, action:step.action, dur:Date.now()-ini, result:String(r).slice(0,160), pos: bot.entity ? {x:+bot.entity.position.x.toFixed(1), y:+bot.entity.position.y.toFixed(1), z:+bot.entity.position.z.toFixed(1)} : null})+'\n'); } catch(e) {}
+            if (r === 'error: timeout') cancelarMovimiento(bot); // corta lo que siga vivo antes del siguiente paso
             results.push({action:step.action, result:r});
-            if (String(r).startsWith('error:')) { necesitaReplan = true; cola = []; try{ bot.clearControlStates(); }catch(e){} break; }
+            if (String(r).startsWith('error:')) { necesitaReplan = true; replanPedido = true; cola = []; try{ bot.clearControlStates(); }catch(e){} break; }
           }
           // Monotonia: un batch viejo (plan rezagado) NUNCA retrocede result.json sobre una marca mas nueva (p.ej. interrumpido).
           { const idRes = planIdActual||cmdId; const idEnDisco = leerId(RESULT_FILE); if (idRes >= idEnDisco) escribirResultado({id:idRes, action:'batch', results, pendientes: cola.length, error: necesitaReplan}); else console.log('[cam] drenado: result omitido, id disco '+idEnDisco+' > batch '+idRes+' (no retroceder)'); }
@@ -721,7 +852,7 @@ async function start() {
         const cmdIdD = leerId(CMD_FILE), resIdD = leerId(RESULT_FILE);
         if (cmdIdD > resIdD) return true;
       } catch(e) {}
-      return !!(pollBusy || ejecutando || cola.length || escapando || necesitaReplan);
+      return !!(pollBusy || ejecutando || cola.length || escapando); // necesitaReplan NO cuenta: el basal sigue aunque el cerebro deba replanear
     }
     function soyMuertoOSinPos() {
       try { return !bot.entity || !bot.entity.position || bot.health == null || bot.health <= 0; } catch(e) { return true; }
@@ -789,7 +920,7 @@ async function start() {
       try {
         if (!bot.entity?.position) return false;
         if (!esDeNoche()) return false;
-        const cercaAlguien = Object.values(bot.players || {}).some(x => x.entity && x.position && bot.entity.position.distanceTo(x.entity.position) < 40);
+        const cercaAlguien = Object.values(bot.players || {}).some(x => { try { const ep = x.entity?.position; return !!ep && bot.entity.position.distanceTo(ep) < 40; } catch(e) { return false; } }); // x.position NO existe en bot.players: es x.entity.position
         if (cercaAlguien) return false;
         // Arreglo: SOLO construir si hay bloque colocable en inventario.
         const hayBloque = (() => { try { return !!findItem(bot, ['oak_planks','spruce_planks','birch_planks','oak_log','spruce_log','birch_log','dirt','grass_block','cobblestone','stone']); } catch(e) { return false; } })();
@@ -799,17 +930,22 @@ async function start() {
         }
         paraLog('refugio', 'de noche y solo: pilar refugio minimo (3 bloques)');
         const ok = await conFisica(bot, async () => {
-          const suelo = bot.entity.position.clone().floored();
-          const bloque = findItem(bot, ['oak_planks','spruce_planks','birch_planks','oak_log','spruce_log','birch_log','dirt','cobblestone','stone']);
+          if (!bot.entity?.position) throw new Error('sin posicion para el pilar');
+          const bloque = findItem(bot, ['oak_planks','spruce_planks','birch_planks','oak_log','spruce_log','birch_log','dirt','grass_block','cobblestone','stone']);
           if (!bloque) throw new Error('sin bloques para el pilar');
           await withTimeout(bot.equip(bloque, 'hand'), 3000);
-          let cursor = suelo;
+          // Pilar de 3: cada iteracion salta y coloca el bloque BAJO LOS PIES (referencia = bloque
+          // en el que esta parado, nunca aire). Sin salto, placeBlock contra aire falla siempre.
           for (let i = 0; i < 3; i++) {
-            const ref = bot.blockAt(cursor);
-            if (!ref || ref.name === 'air') throw new Error('sin referencia solida en ' + cursor);
+            if (!bot.entity?.position) throw new Error('sin posicion a mitad del pilar');
+            bot.setControlState('jump', true);
+            await sleep(380);
+            const ref = bot.blockAt(bot.entity.position.clone().offset(0, -1, 0).floored());
+            if (!ref || ref.name === 'air' || ref.boundingBox !== 'block') throw new Error('sin referencia solida bajo los pies en ' + (ref ? ref.name : 'null'));
             await withTimeout(bot.placeBlock(ref, new (require('vec3').Vec3)(0, 1, 0)), 4000);
-            cursor = cursor.clone(); cursor.y += 1;
+            await sleep(250);
           }
+          bot.setControlState('jump', false);
           return 'pilar ok';
         }).catch(e => 'error: ' + e.message);
         return !String(ok).startsWith('error:');
@@ -868,6 +1004,20 @@ async function start() {
         return false;
       } catch(e) { console.log('[parasimpático] picar fallo:', e.message); return false; }
     }
+    let paraDiagUltimo = 0;
+    setInterval(() => {
+      try {
+        const motivo = soyMuertoOSinPos() ? 'muerto/sin_pos' :
+          escapando ? 'escapando' :
+          paraBusy ? 'paraBusy' :
+          cerebroConOrden() ? ('cerebroConOrden pollBusy='+pollBusy+' ejecutando='+ejecutando+' cola='+cola.length+' escapando='+escapando) :
+          (Date.now() < paraCooldownHasta ? 'cooldown basal' : 'libre (deberia correr basal)');
+        if (Date.now() - paraDiagUltimo >= 60000) {
+          paraDiagUltimo = Date.now();
+          console.log('[parasimpático] diag 60s:', motivo, '| tarea='+paraEstado.tarea);
+        }
+      } catch(e) {}
+    }, 5000);
     setInterval(async () => {
       // (c) Muerte/respawn: congelado total.
       if (soyMuertoOSinPos()) {
@@ -934,11 +1084,13 @@ async function start() {
         cmd = JSON.parse(fs.readFileSync(CMD_FILE,'utf8'));
         if (!cmd.id || cmd.id <= cmdId) return; // <= (no ===): ids viejos/detras nunca se re-ejecutan
         cmdId = cmd.id;
-        necesitaReplan = false; // sin esto, un error anterior bloquea la cola para siempre
+        necesitaReplan = false; replanPedido = false; // sin esto, un error anterior bloquea la cola para siempre
         cola = [Array.isArray(cmd.batch) && cmd.batch.length ? cmd.batch.slice(0,10) : [cmd]]; // reemplaza, no acumula
+        planIdActual = cmd.id; // el drenado escribe result con ESTE id (fix: lotes de cmd.json ya no salen con id viejo)
         shouldWrite = true;
         pollBusy = true; pollStartedAt = Date.now();
-        drenarCola(); // drena ya: este poll ya no ejecuta directo, solo encola y dispara el drenado
+        cancelarMovimiento(bot);   // la orden del cerebro corta al basal que este caminando
+        drenarCola().catch(e => console.log('[cam] drenar fallo:', e.message)); // drena ya
         writingResult = true;
         escribirResultado({id:cmd.id, action:cmd.batch?'batch':cmd.action, results:[{action:'encolado', result:'batch en cola ('+cola.length+' pendientes)'}], pendientes: cola.length, error:false});
       } catch(e) { if (cmd) { console.error('[cam] error batch', cmd.id, cmd.action, e.stack || e.message); results.push({action:cmd.action||'batch', result:'error: '+e.message}); registrar({tipo:'error', id:cmd.id, action:cmd.action||'batch', result:String(e.message).slice(0,160)}); } }
@@ -984,7 +1136,7 @@ async function start() {
     // Al spawnear el bot queda quieto. El cron decide despues con estado fresco.
     return;
   });
-  bot.on('respawn', async ()=>{ try { globalThis.__emberSpawnAt = Date.now(); } catch(e) {} try { spawnAt = Date.now(); } catch(e) {} console.log('[cam] respawn: quieto, sin pathfinder hasta orden'); try{ bot.clearControlStates(); }catch(e){} bot.__pfReady=false; try { await withTimeout(bot.waitForChunksToLoad(), 8000); } catch(e) {} for (let _wi = 0; _wi < 20 && !posFinita(bot); _wi++) await sleep(250); try { bot.physicsEnabled = true; } catch(e) {} console.log('[cam] respawn: fisica estable ON, posFinita=', posFinita(bot)); });
+  bot.on('respawn', async ()=>{ try { globalThis.__emberSpawnAt = Date.now(); } catch(e) {} try { spawnAt = Date.now(); } catch(e) {} console.log('[cam] respawn: quieto, sin pathfinder hasta orden'); try{ bot.clearControlStates(); }catch(e){} bot.__pfReady=false; try { await withTimeout(bot.waitForChunksToLoad(), 8000); } catch(e) {} for (let _wi = 0; _wi < 20 && !posFinita(bot); _wi++) await sleep(250); try { bot.physicsEnabled = false; } catch(e) {} console.log('[cam] respawn: fisica OFF (contencion), posFinita=', posFinita(bot)); });
   // REFLEJO: ahogarse tarda ~15s y el cron tarda minutos. Estos eventos disparan el escape EN el bot.
   // REFLEJO AUTO DESACTIVADO (bucle entra/sale 03:42): bot.on('breath', ()=>{ reflejo(bot); });
   // REFLEJO AUTO DESACTIVADO (bucle entra/sale 03:42): bot.on('health', ()=>{ reflejo(bot); });

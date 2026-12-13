@@ -114,6 +114,7 @@ function snapshot() {
     lock: { t: lock.t || 0, ageMs: lock.t ? now - lock.t : null, free: !lock.t || (now - lock.t) >= 300000 },
     cmd: { id: cmd.id || 0, t: cmd.t || null, pending },
     result: { id: result.id || 0, action: result.action || null, results: result.results || [], ageMs: result.t ? now - result.t : null },
+    colaInfo: (() => { const c = state.cola || {}; const ud = readJSON(CAM + '/ultimo_disparo.json', {}); const ultErr = (() => { const r = (result.results || []).find(x => String(x.result||'').startsWith('error:')); return r ? (r.action + ': ' + String(r.result).slice(0,120)) : (result.error ? 'error de batch' : null); })(); return { pendientes: c.pendientes ?? (result.pendientes ?? 0), ejecutando: !!c.ejecutando, necesitaReplan: !!c.necesitaReplan, planIdActual: c.planIdActual ?? null, movEpoca: c.movEpoca ?? null, ultimoError: ultErr, ultimoDisparo: ud.t ? {t: ud.t, motivo: ud.motivo || null, disparosHoy: ud.disparosHoy ?? null} : null }; })(),
     inbox: { cursor, lines: chatState },
     timeline, sessions, binds,
     watchdog: { restartsByWatchdog: wdRestarts, stateAgeMs: state.t ? now - state.t : null, cooling: wdCooling() },
@@ -247,6 +248,15 @@ async function load(){
     cards.push(card('💬 CHAT (inbox, solo gandhyman)',
       kv('Cursor t', d.inbox.cursor)+
       '<pre style="margin-top:8px">'+esc((d.inbox.lines||[]).map(x=>x.text? ('['+new Date(x.t).toLocaleTimeString()+'] '+x.from+': '+x.text):JSON.stringify(x)).join('\\n')||'(sin mensajes)')+'</pre>'));
+    const cq=d.colaInfo||{};
+    cards.push(card('🧭 COLA DE PLANES '+(cq.pendientes>0?'<span class="pill on">TRABAJANDO</span>':'<span class="pill off">VACÍA</span>'),
+      kv('Batches pendientes', cq.pendientes??'—', (cq.pendientes>0)?'ok':'warn')+
+      kv('Ejecutando ahora', cq.ejecutando?'sí':'no')+
+      kv('Necesita replanteo', cq.necesitaReplan?'sí':'no', cq.necesitaReplan?'bad':'ok')+
+      kv('Plan actual', cq.planIdActual??'—')+
+      kv('Época movimientos', cq.movEpoca??'—')+
+      kv('Último error', esc(cq.ultimoError||'—'), cq.ultimoError?'bad':'')+
+      kv('Último disparo', cq.ultimoDisparo? esc(new Date(cq.ultimoDisparo.t).toLocaleTimeString())+' · '+esc(cq.ultimoDisparo.motivo||''):esc('—'))));
     cards.push(card('📜 LOG VIEWER (reciente)',
       '<pre>'+esc((d.viewerLog||[]).join('\\n')||'(sin líneas)')+'</pre>'));
     // --- Panel v2: timeline, mapa, cerebro, sesiones, vigilante, seguridad ---
