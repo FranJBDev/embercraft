@@ -78,6 +78,8 @@ const posFinita = (bot) => {
 let terminado = false
 let kicked = null
 let conectado = false
+let fisicaActiva = false
+let ticksLogueados = 0
 
 function terminar(motivo) {
   if (terminado) return
@@ -107,6 +109,7 @@ async function verificarSuelo() {
 function encender() {
   if (terminado) return
   bot.physicsEnabled = true
+  fisicaActiva = true
   log('fisica_on', foto(bot))
   const t0 = Date.now()
   const timer = setInterval(() => {
@@ -132,6 +135,26 @@ const guardia = setTimeout(() => {
   if (!conectado) terminar('sin_spawn')
 }, 60000)
 
+// Trazas: de dónde sale la velocidad no finita. Estos listeners se registran
+// después de los de Mineflayer, así que ven el estado ya actualizado.
+bot._client.once('login', () => {
+  bot.physicsEnabled = false   // apagada desde el login, antes de cualquier tick
+  log('login', foto(bot))
+})
+bot._client.on('position', () => log('position', foto(bot)))
+bot._client.on('entity_velocity', (p) => log('entity_velocity', {
+  entityId: p.entityId,
+  propia: Boolean(bot.entity) && p.entityId === bot.entity.id,
+  vx: r(p.velocityX), vy: r(p.velocityY), vz: r(p.velocityZ),
+}))
+bot._client.on('explosion', (p) => log('explosion', {
+  motion: [r(p.playerMotionX), r(p.playerMotionY), r(p.playerMotionZ)],
+}))
+bot.on('physicsTick', () => {
+  if (!fisicaActiva || ticksLogueados >= 5) return
+  ticksLogueados += 1
+  log('tick', foto(bot))
+})
 bot.on('forcedMove', () => log('forcedMove', foto(bot)))
 bot.on('kicked', (razon, desdeServidor) => {
   kicked = String(razon)
