@@ -3,7 +3,7 @@
 // No es el viewer: usa su propio usuario y no toca cmd.json, state.json ni plans.json.
 //
 // Uso (desde cam/viewer, con las dependencias instaladas):
-//   node kick-test.js                  -> espera bloque sólido bajo los pies (2 s) y onGround antes de encender la física
+//   node kick-test.js                  -> espera bloque sólido bajo los pies (2 s) y pies sobre la superficie antes de encender la física
 //   node kick-test.js --sin-verificar  -> control: enciende la física 3 s después del spawn, como el viewer anterior
 //
 // Variables opcionales: MC_HOST (localhost), MC_PORT (25565), MC_USER (EmberCamTest), MC_VERSION (1.16.5)
@@ -94,7 +94,12 @@ async function verificarSuelo() {
   let seguidos = 0
   while (Date.now() < limite && !terminado) {
     const b = bloqueBajoPies(bot)
-    const listo = Boolean(b && b.solido && bot.entity.onGround && posFinita(bot))
+    // Con la física apagada, onGround queda fijo en false después de cada paquete
+    // position del servidor, así que no se puede usar como condición. En su lugar:
+    // bloque sólido bajo los pies y pies exactamente sobre la superficie (y entero).
+    const p = bot.entity.position
+    const sobreSuperficie = Math.abs(p.y - Math.round(p.y)) < 0.05
+    const listo = Boolean(b && b.solido && sobreSuperficie && posFinita(bot))
     seguidos = listo ? seguidos + 1 : 0
     if (seguidos * PASO_VERIFICAR_MS >= TIEMPO_SUELO_MS) {
       log('suelo_ok', { ...foto(bot), suelo: b })
