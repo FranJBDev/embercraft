@@ -5,6 +5,8 @@
 // Uso (desde cam/viewer, con las dependencias instaladas):
 //   node kick-test.js                  -> espera bloque sólido bajo los pies (2 s) y pies sobre la superficie antes de encender la física
 //   node kick-test.js --sin-verificar  -> control: enciende la física 3 s después del spawn, como el viewer anterior
+//   node kick-test.js --caminar        -> igual que el verificado, pero después camina MC_DIST bloques (6 por defecto)
+//                                         hacia donde mira el bot. Ponlo en terreno plano antes de correrlo.
 //
 // Variables opcionales: MC_HOST (localhost), MC_PORT (25565), MC_USER (EmberCamTest), MC_VERSION (1.16.5)
 //
@@ -17,6 +19,9 @@ const fs = require('fs')
 const mineflayer = require('mineflayer')
 
 const SIN_VERIFICAR = process.argv.includes('--sin-verificar')
+const CAMINAR = process.argv.includes('--caminar')
+const DISTANCIA = Number(process.env.MC_DIST || 6)
+const TIEMPO_CAMINAR_MS = 10000
 const CFG = {
   host: process.env.MC_HOST || 'localhost',
   port: Number(process.env.MC_PORT || 25565),
@@ -24,7 +29,8 @@ const CFG = {
   version: process.env.MC_VERSION || '1.16.5',
   auth: 'offline',
 }
-const ARCHIVO = `kick-log-${SIN_VERIFICAR ? 'control' : 'verificado'}-${Date.now()}.jsonl`
+const MODO = CAMINAR ? 'caminar' : (SIN_VERIFICAR ? 'control' : 'verificado')
+const ARCHIVO = `kick-log-${MODO}-${Date.now()}.jsonl`
 const PASO_VERIFICAR_MS = 200
 const TIEMPO_SUELO_MS = 2000        // bloque sólido bajo los pies durante este tiempo seguido
 const TIEMPO_MAX_ESPERA_MS = 30000  // si no se verifica el suelo en este tiempo, aborta
@@ -111,11 +117,38 @@ async function verificarSuelo() {
   return false
 }
 
+function distanciaHorizontal(a, b) {
+  return Math.hypot(a.x - b.x, a.z - b.z)
+}
+
+// Camina hacia donde mira el bot con física encendida, usando los mismos controles
+// que el walker del viewer. Se detiene al llegar a DISTANCIA o al agotar el tiempo.
+async function caminar() {
+  log('caminar_inicio', { distancia: DISTANCIA, ...foto(bot) })
+  await dormir(1000)
+  if (terminado) return
+  const arranque = bot.entity.position.clone()
+  const t0 = Date.now()
+  bot.setControlState('forward', true)
+  const timer = setInterval(() => {
+    if (terminado) return clearInterval(timer)
+    const recorrido = distanciaHorizontal(bot.entity.position, arranque)
+    log('paso_caminar', { dt: Date.now() - t0, recorrido: r(recorrido), ...foto(bot), suelo: bloqueBajoPies(bot) })
+    const llegoDestino = recorrido >= DISTANCIA
+    if (llegoDestino || Date.now() - t0 >= TIEMPO_CAMINAR_MS) {
+      clearInterval(timer)
+      bot.clearControlStates()
+      dormir(1000).then(() => terminar(llegoDestino ? 'caminar_ok' : 'caminar_sin_llegar'))
+    }
+  }, PASO_OBSERVAR_MS)
+}
+
 function encender() {
   if (terminado) return
   bot.physicsEnabled = true
   fisicaActiva = true
   log('fisica_on', foto(bot))
+  if (CAMINAR) return caminar()
   const t0 = Date.now()
   const timer = setInterval(() => {
     if (terminado) return clearInterval(timer)
@@ -133,7 +166,7 @@ process.on('uncaughtException', (err) => {
 })
 
 const bot = mineflayer.createBot(CFG)
-log('inicio', { modo: SIN_VERIFICAR ? 'control' : 'verificado', archivo: ARCHIVO, host: CFG.host, port: CFG.port, username: CFG.username, version: CFG.version })
+log('inicio', { modo: MODO, archivo: ARCHIVO, host: CFG.host, port: CFG.port, username: CFG.username, version: CFG.version })
 
 // Si nunca entra al mundo, no dejes el proceso colgado.
 const guardia = setTimeout(() => {
